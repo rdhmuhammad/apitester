@@ -82,9 +82,10 @@ export const BodyEditor: React.FC<IBodyEditor> = (
         item.key.toLowerCase().includes(searchVariable.toLowerCase())
     );
 
-    const toggleMultipartField = (field: keyof ItemUrl, pId: string) => {
-        const body = (selectBody?.formdata ?? []).map((item) => {
-            if (item.id !== pId) return item;
+    const toggleMultipartField = (field: keyof ItemUrl, pId: string, idx?: number) => {
+        const body = (selectBody?.formdata ?? []).map((item, i) => {
+            const matched = item.id ? item.id === pId : i === idx
+            if (!matched) return item;
             const nextValue =
                 field === "disabled"
                     ? !item[field]
@@ -96,31 +97,41 @@ export const BodyEditor: React.FC<IBodyEditor> = (
             if (field === "type") {
                 updated.value = ""
                 updated.src = ""
-                if (nextValue === "text") removeFile(pId)
+                if (nextValue === "text" && item.id) removeFile(item.id)
             }
             return updated as ItemUrl;
         })
         dispatch(setBody({body: body}))
     }
 
-    const updateFormdataField = (pId: string, field: keyof ItemUrl, value: string | boolean) => {
-        const body = (selectBody?.formdata ?? []).map((item) =>
-            item.id === pId ? {...item, [field]: value} : item
+    const updateFormdataField = (pId: string, field: keyof ItemUrl, value: string | boolean, idx?: number) => {
+        const body = (selectBody?.formdata ?? []).map((item, i) =>
+            (item.id ? item.id === pId : i === idx) ? {...item, [field]: value} : item
         )
         dispatch(setBody({body: body}))
     }
 
-    const removeFormdataField = (pId: string) => {
-        removeFile(pId)
-        const body = (selectBody?.formdata ?? []).filter((item) => item.id !== pId)
+    const removeFormdataField = (pId: string, idx?: number) => {
+        if (pId) removeFile(pId)
+        const body = (selectBody?.formdata ?? []).filter((item, i) =>
+            item.id ? item.id !== pId : i !== idx
+        )
         dispatch(setBody({body: body}))
     }
 
     const addFormdataField = (key: string, value: string, description: string, type: string) => {
         const id = crypto.randomUUID()
-        const newVar: ItemUrl = {id, key, value, description, type, src: type === 'file' ? value : ""}
-        if (type === 'file' && newFileRef.current) {
-            setFile(id, newFileRef.current)
+        const pickedFile = newFileRef.current
+        const newVar: ItemUrl = {
+            id,
+            key,
+            value: type === "file" ? (pickedFile?.name || value) : value,
+            description,
+            type,
+            src: type === "file" ? value : "",
+        }
+        if (type === "file" && pickedFile) {
+            setFile(id, pickedFile)
             newFileRef.current = null
         }
         const body = [...(selectBody?.formdata ?? []), newVar]
@@ -211,8 +222,10 @@ export const BodyEditor: React.FC<IBodyEditor> = (
                         <span className="col-span-4">Description</span>
                         <span className="col-span-2"/>
                     </div>
-                    {selectBody?.formdata?.map((item) => (
-                        <div key={item.id ?? item.key}
+                    {selectBody?.formdata?.map((item, idx) => {
+                        const rowKey = item.id || String(idx)
+                        return (
+                        <div key={rowKey}
                              className={cn(
                                  "grid grid-cols-12 border-t border-border px-3 py-2 items-center",
                                  item.disabled && "opacity-50"
@@ -220,7 +233,7 @@ export const BodyEditor: React.FC<IBodyEditor> = (
                             <div className="col-span-3">
                                 <Input
                                     value={item.key}
-                                    onChange={(e) => updateFormdataField(item.id!, "key", e.target.value)}
+                                    onChange={(e) => updateFormdataField(item.id ?? "", "key", e.target.value, idx)}
                                     className="h-8 bg-background"
                                     disabled={item.disabled}
                                 />
@@ -234,15 +247,19 @@ export const BodyEditor: React.FC<IBodyEditor> = (
                                     {item.type === "file" ? (
                                         <div className="ml-2">
                                             <input
-                                                id={`file-${item.id}`}
+                                                id={`file-${rowKey}`}
                                                 type="file"
                                                 className="hidden"
                                                 onChange={(e) => {
                                                     const file = e.target.files?.[0]
+                                                    e.target.value = ""
                                                     if (file) {
-                                                        setFile(item.id!, file)
-                                                        const body = (selectBody?.formdata ?? []).map((it) =>
-                                                            it.id === item.id ? {...it, src: file.name, value: file.name} : it
+                                                        const rowId = item.id || crypto.randomUUID()
+                                                        setFile(rowId, file)
+                                                        const body = (selectBody?.formdata ?? []).map((it, i) =>
+                                                            (item.id ? it.id === item.id : i === idx)
+                                                                ? {...it, id: rowId, src: file.name, value: file.name}
+                                                                : it
                                                         )
                                                         dispatch(setBody({body}))
                                                     }
@@ -250,7 +267,7 @@ export const BodyEditor: React.FC<IBodyEditor> = (
                                                 disabled={item.disabled}
                                             />
                                             <label
-                                                htmlFor={`file-${item.id}`}
+                                                htmlFor={`file-${rowKey}`}
                                                 className="cursor-pointer rounded bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600 hover:bg-slate-200"
                                             >
                                                 {item.src ? item.src : "Choose File"}
@@ -259,7 +276,7 @@ export const BodyEditor: React.FC<IBodyEditor> = (
                                     ) : (
                                         <Input
                                             value={item.value}
-                                            onChange={(event) => updateFormdataField(item.id!, "value", event.target.value)}
+                                            onChange={(event) => updateFormdataField(item.id ?? "", "value", event.target.value, idx)}
                                             className={cn(
                                                 "h-8 flex-1 border-0 bg-transparent rounded-none shadow-none focus-visible:ring-0 focus-visible:border-0",
                                                 "disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50"
@@ -273,7 +290,7 @@ export const BodyEditor: React.FC<IBodyEditor> = (
                                         size="xs"
                                         onClick={e => {
                                             e.preventDefault()
-                                            toggleMultipartField("type", item.id!)
+                                            toggleMultipartField("type", item.id ?? "", idx)
                                         }}
                                         className={cn(
                                             "mr-2 select-none rounded-sm border border-border",
@@ -289,7 +306,7 @@ export const BodyEditor: React.FC<IBodyEditor> = (
                             <div className="col-span-4 pl-3">
                                 <Input
                                     value={item.description ?? ""}
-                                    onChange={(e) => updateFormdataField(item.id!, "description", e.target.value)}
+                                    onChange={(e) => updateFormdataField(item.id ?? "", "description", e.target.value, idx)}
                                     className="h-8 bg-background text-xs text-muted-foreground"
                                     disabled={item.disabled}
                                     placeholder="description"
@@ -300,7 +317,7 @@ export const BodyEditor: React.FC<IBodyEditor> = (
                                     type="button"
                                     variant="outline"
                                     size="sm"
-                                        onClick={() => toggleMultipartField("disabled", item.id!)}
+                                        onClick={() => toggleMultipartField("disabled", item.id ?? "", idx)}
                                     className="h-8 w-8 p-0"
                                 >
                                     {!item.disabled ? (
@@ -313,14 +330,15 @@ export const BodyEditor: React.FC<IBodyEditor> = (
                                     type="button"
                                     variant="ghost"
                                     size="sm"
-                                        onClick={() => removeFormdataField(item.id!)}
+                                        onClick={() => removeFormdataField(item.id ?? "", idx)}
                                     className="h-8 w-8 p-0 text-destructive hover:text-destructive hover:bg-destructive/10"
                                 >
                                     <Trash2 className="h-4 w-4"/>
                                 </Button>
                             </div>
                         </div>
-                    ))}
+                        )
+                    })}
                     <div className="grid grid-cols-12 border-t border-border px-3 py-2 items-center">
                         <div className="col-span-3">
                             <Input
@@ -344,6 +362,7 @@ export const BodyEditor: React.FC<IBodyEditor> = (
                                                 className="hidden"
                                                 onChange={(e) => {
                                                     const file = e.target.files?.[0]
+                                                    e.target.value = ""
                                                     if (file) {
                                                         newFileRef.current = file
                                                         setNewFdValue(file.name)
@@ -377,6 +396,8 @@ export const BodyEditor: React.FC<IBodyEditor> = (
                                         size="xs"
                                         onClick={e => {
                                             e.preventDefault()
+                                            newFileRef.current = null
+                                            setNewFdValue("")
                                             setNewFdValueType(newFdValueType === "file" ? "text" : "file")
                                         }}
                                         className={cn(

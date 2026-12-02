@@ -6,7 +6,7 @@ import type {ScriptMutationDto, ScriptResultDto} from "@/app/slices/index.ts";
 import axios from "@/config/axios.ts";
 import type {ScriptLog, SendResponse} from "@/types/response.ts";
 import {type AxiosResponse, isCancel} from "axios";
-import {getFile} from "@/lib/fileStore.ts";
+import {resolveFile} from "@/lib/fileStore.ts";
 import CustomToast from "@/components/common/toast";
 import type { RestRequestResponse } from "../types/scriptRunner";
 import {setCurrentResponse, setScriptResult} from "@/app/slices/collectionSlices.ts";
@@ -29,24 +29,27 @@ type AxiosResponseWithDuration<T = unknown> = AxiosResponse<T> & {
     duration?: number
 }
 
-const formData = (request: ItemUrl[]): FormData => {
+const buildFormData = async (request: ItemUrl[]): Promise<{ data: FormData; missingFiles: string[] }> => {
     const dt = new FormData()
+    const missingFiles: string[] = []
     for (const item of request) {
         if (item.disabled || !item.key) continue
-        if (item.type === "file" && item.id) {
-            const file = getFile(item.id)
+        if (item.type === "file") {
+            const file = await resolveFile(item.id ?? "")
             if (file) {
                 dt.append(item.key, file)
-                continue
+            } else {
+                missingFiles.push(item.key)
             }
+            continue
         }
         dt.append(item.key, item.value ?? "")
     }
-    return dt
+    return { data: dt, missingFiles }
 }
 
 export const buildRawRequest = (request: ISendRequest): string => {
-    const isFormData = request.contentType === 'multipart/form-data'
+    const isFormData = request.contentType.toLowerCase().includes('multipart/form-data')
     const headersWithoutCt = request.headers.filter(
         h => h.key.toLowerCase() !== 'content-type' && !h.disabled && h.value
     )
@@ -132,7 +135,7 @@ export const parseBlobResponse = async (blob: Blob, contentType: string): Promis
 }
 
 export const sendApiRequest = async (request: ISendRequest): Promise<SendResponse | null> => {
-    const isFormData = request.contentType === "multipart/form-data"
+    const isFormData = request.contentType.toLowerCase().includes("multipart/form-data")
     const baseURL = request.baseUrl
     // Strip any query/hash on endpoint because requestParams carries query parameters separately.
     const url = request.endpoint.split(/[?#]/)[0]
@@ -152,7 +155,14 @@ export const sendApiRequest = async (request: ISendRequest): Promise<SendRespons
 
     let requestData: unknown = undefined
     if (isFormData) {
-        requestData = formData(request.formData ?? [])
+        const { data, missingFiles } = await buildFormData(request.formData ?? [])
+        if (missingFiles.length > 0) {
+            CustomToast.error(
+                `File not attached for multipart field(s): ${missingFiles.join(", ")}. Please select the file again.`
+            )
+            return null
+        }
+        requestData = data
     } else if (request.contentType === "application/json") {
         requestData = request.raw ?? "{}"
     } else if (request.raw) {
