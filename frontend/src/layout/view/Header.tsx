@@ -147,6 +147,7 @@ const HeaderLayout: React.FC<{ onSend: HeaderAction }> = (
                 host: currRequest.request?.url?.host ?? [],
                 path: currRequest.request?.url?.path ?? [],
                 query: currRequest.request?.url?.query ?? [],
+                variable: currRequest.request?.url?.variable ?? [],
             },
             body: currRequest.request?.body,
             script: scriptValue ?? "",

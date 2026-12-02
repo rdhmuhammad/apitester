@@ -10,6 +10,8 @@ import {getFile} from "@/lib/fileStore.ts";
 import CustomToast from "@/components/common/toast";
 import type { RestRequestResponse } from "../types/scriptRunner";
 import {setCurrentResponse, setScriptResult} from "@/app/slices/collectionSlices.ts";
+import {resolvePathVariables} from "@/lib/urlUtils.ts";
+import {getHttpStatusText} from "@/lib/httpStatus.ts";
 
 export interface ISendRequest {
     baseUrl: string
@@ -73,17 +75,20 @@ export const buildRawRequest = (request: ISendRequest): string => {
     }
 
     let bodyStr = ''
-    if (request.contentType === 'application/json') {
+    if (request.contentType === 'application/json' || request.contentType === 'application/x-www-form-urlencoded') {
         bodyStr = request.raw ?? ''
     } else if (isFormData && request.formData) {
         bodyStr = request.formData
             .filter(f => !f.disabled && f.key)
             .map(f => `${f.key}: ${f.type === 'file' ? (f.src || f.value || '[File]') : f.value}`)
             .join('\n')
+    } else if (request.raw) {
+        bodyStr = request.raw
     }
 
+    const endpointPath = request.endpoint.split(/[?#]/)[0]
     const lines = [
-        `${request.method} ${request.baseUrl}${request.endpoint}${queryString} HTTP/1.1`,
+        `${request.method} ${request.baseUrl}${endpointPath}${queryString} HTTP/1.1`,
         `Host: ${host}`,
         headerLines,
         '',
@@ -103,7 +108,9 @@ const blobToDataUrl = (blob: Blob): Promise<string> =>
 
 export const parseBlobResponse = async (blob: Blob, contentType: string): Promise<{
     data: unknown
+    rawText?: string
     size: string
+    byteSize: number
     isBinary: boolean
 }> => {
     const ct = (contentType ?? "").toLowerCase()
@@ -112,21 +119,23 @@ export const parseBlobResponse = async (blob: Blob, contentType: string): Promis
 
     if (isBinary) {
         const dataUrl = await blobToDataUrl(blob)
-        return {data: dataUrl, size: (blob.size / 1024).toFixed(2), isBinary}
+        return {data: dataUrl, size: (blob.size / 1024).toFixed(2), byteSize: blob.size, isBinary}
     }
 
     const text = await blob.text()
+    const byteSize = new Blob([text]).size
     try {
-        return {data: JSON.parse(text), size: (new Blob([text]).size / 1024).toFixed(2), isBinary}
+        return {data: JSON.parse(text), rawText: text, size: (byteSize / 1024).toFixed(2), byteSize, isBinary}
     } catch {
-        return {data: text, size: (new Blob([text]).size / 1024).toFixed(2), isBinary}
+        return {data: text, rawText: text, size: (byteSize / 1024).toFixed(2), byteSize, isBinary}
     }
 }
 
 export const sendApiRequest = async (request: ISendRequest): Promise<SendResponse | null> => {
     const isFormData = request.contentType === "multipart/form-data"
-    let baseURL = request.baseUrl
-    let url = request.endpoint
+    const baseURL = request.baseUrl
+    // Strip any query/hash on endpoint because requestParams carries query parameters separately.
+    const url = request.endpoint.split(/[?#]/)[0]
 
     const requestHeaders: Record<string, string> = {}
     for (const it of request.headers) {
@@ -169,7 +178,7 @@ export const sendApiRequest = async (request: ISendRequest): Promise<SendRespons
         }) as AxiosResponseWithDuration<Blob>
 
         const contentType = (response.headers["content-type"] as string)?.toLowerCase() ?? ""
-        const {data, size: responseSize, isBinary} = await parseBlobResponse(response.data as Blob, contentType)
+        const {data, rawText, size: responseSize, byteSize, isBinary} = await parseBlobResponse(response.data as Blob, contentType)
 
         const responseHeaders: Record<string, string> = {}
         if (response.headers) {
@@ -183,9 +192,11 @@ export const sendApiRequest = async (request: ISendRequest): Promise<SendRespons
             protocol: "HTTP/1.1",
             responseTime: response.duration ?? 0,
             responseSize,
+            responseSizeBytes: byteSize,
             statusCode: response?.status ?? 0,
-            statusText: response?.statusText ?? 'UNKNOWN',
+            statusText: response?.statusText || (response?.status ? getHttpStatusText(response.status, 'UNKNOWN') : 'UNKNOWN'),
             data,
+            rawText,
             contentType,
             isBinary,
             headers: responseHeaders,
@@ -198,9 +209,11 @@ export const sendApiRequest = async (request: ISendRequest): Promise<SendRespons
                 protocol: "HTTP/1.1",
                 responseTime: 0,
                 responseSize: "0",
+                responseSizeBytes: 0,
                 statusCode: 0,
                 statusText: "Canceled",
                 data: null,
+                rawText: "",
                 contentType: "",
                 isBinary: false,
                 headers: {},
@@ -220,9 +233,9 @@ export const sendApiRequest = async (request: ISendRequest): Promise<SendRespons
         // Handle network errors (e.g. ERR_CONNECTION_REFUSED, CORS)
         const blob = error?.response?.data
         const contentType = error?.response?.headers?.["content-type"] ?? ""
-        const {data, size, isBinary} = blob
+        const {data, rawText, size, byteSize, isBinary} = blob
             ? await parseBlobResponse(blob, contentType)
-            : {data: null, size: "0", isBinary: false}
+            : {data: null, rawText: "", size: "0", byteSize: 0, isBinary: false}
 
         CustomToast.error(error.message ?? "Request failed");
         return {
@@ -230,9 +243,11 @@ export const sendApiRequest = async (request: ISendRequest): Promise<SendRespons
             protocol: "HTTP/1.1",
             responseTime: error.duration ?? 0,
             responseSize: size,
+            responseSizeBytes: byteSize,
             statusCode: error.response?.status ?? 0,
-            statusText: error.response?.statusText ?? error.message ?? "UNKNOWN",
+            statusText: error.response?.statusText || (error.response?.status ? getHttpStatusText(error.response.status, error.message ?? "UNKNOWN") : (error.message ?? "UNKNOWN")),
             data,
+            rawText,
             contentType,
             isBinary,
             headers: {},
@@ -324,7 +339,7 @@ const applyVariableMutations = (
     }
 }
 
-const applyMutatedRequestToSendConfig = (
+export const applyMutatedRequestToSendConfig = (
     baseConfig: ISendRequest,
     mutatedRequest: RestRequestResponse,
     vars: Record<string, string>,
@@ -338,13 +353,14 @@ const applyMutatedRequestToSendConfig = (
         for (const item of mutatedRequest.headers) {
             if (!item) continue
             if (typeof item === "object") {
-                const k = (item as any).key ?? (item as any).name ?? ""
-                const v = (item as any).value !== undefined ? (item as any).value : ""
+                const rec = item as unknown as Record<string, unknown>
+                const k = rec.key ?? rec.name ?? ""
+                const v = rec.value !== undefined ? rec.value : ""
                 rawHeaders.push({
-                    id: (item as any).id || crypto.randomUUID(),
-                    key: String(k),
+                    id: typeof rec.id === "string" && rec.id ? rec.id : crypto.randomUUID(),
+                    key: resolveVariables(String(k), vars),
                     value: resolveVariables(v, vars),
-                    disabled: Boolean((item as any).disabled),
+                    disabled: Boolean(rec.disabled),
                 })
             }
         }
@@ -353,7 +369,7 @@ const applyMutatedRequestToSendConfig = (
             if (/^\d+$/.test(propKey) || typeof propVal === "function") continue
             rawHeaders.push({
                 id: crypto.randomUUID(),
-                key: propKey,
+                key: resolveVariables(propKey, vars),
                 value: resolveVariables(propVal, vars),
                 disabled: false,
             })
@@ -363,17 +379,58 @@ const applyMutatedRequestToSendConfig = (
             if (typeof value === "function") continue
             rawHeaders.push({
                 id: crypto.randomUUID(),
-                key,
+                key: resolveVariables(key, vars),
                 value: resolveVariables(value, vars),
                 disabled: false,
             })
         }
     }
 
+    // 1b. Auth normalization (apply mutatedRequest.auth if active and not disabled)
+    const auth = mutatedRequest.auth
+    const extraAuthQueryParams: ItemUrl[] = []
+    if (auth && !auth.disabled && auth.authSource !== "none" && auth.type && auth.type !== "noauth") {
+        const authType = auth.type.toLowerCase()
+        const upsertAuthHeader = (hdrKey: string, hdrVal: string) => {
+            const existingIdx = rawHeaders.findIndex(
+                (h) => !h.disabled && h.key.toLowerCase() === hdrKey.toLowerCase()
+            )
+            if (existingIdx !== -1) {
+                rawHeaders[existingIdx].value = hdrVal
+            } else {
+                rawHeaders.push({ id: crypto.randomUUID(), key: hdrKey, value: hdrVal, disabled: false })
+            }
+        }
+        if (authType === "bearer" && Array.isArray(auth.bearer)) {
+            const tokenEntry = auth.bearer.find((p) => p.key === "token") ?? auth.bearer[0]
+            const tokenVal = tokenEntry ? resolveVariables(tokenEntry.value ?? "", vars) : ""
+            if (tokenVal) {
+                upsertAuthHeader("Authorization", /^bearer\s+/i.test(tokenVal) ? tokenVal : `Bearer ${tokenVal}`)
+            }
+        } else if (authType === "basic" && Array.isArray(auth.basic)) {
+            const user = resolveVariables(auth.basic.find((p) => p.key === "username")?.value ?? "", vars)
+            const pass = resolveVariables(auth.basic.find((p) => p.key === "password")?.value ?? "", vars)
+            if (user || pass) {
+                upsertAuthHeader("Authorization", `Basic ${btoa(`${user}:${pass}`)}`)
+            }
+        } else if (authType === "apikey" && Array.isArray(auth.apikey)) {
+            const k = resolveVariables(auth.apikey.find((p) => p.key === "key")?.value ?? "", vars)
+            const v = resolveVariables(auth.apikey.find((p) => p.key === "value")?.value ?? "", vars)
+            const where = resolveVariables(auth.apikey.find((p) => p.key === "in")?.value ?? "header", vars)
+            if (k) {
+                if (where.toLowerCase() === "query") {
+                    extraAuthQueryParams.push({ id: crypto.randomUUID(), key: k, value: v, disabled: false })
+                } else {
+                    upsertAuthHeader(k, v)
+                }
+            }
+        }
+    }
+
     const contentTypeHeader = rawHeaders.find(
         (h) => h?.key?.toLowerCase() === "content-type" && !h.disabled
     )
-    const contentType = contentTypeHeader
+    let contentType = contentTypeHeader
         ? contentTypeHeader.value
         : baseConfig.contentType
 
@@ -382,16 +439,21 @@ const applyMutatedRequestToSendConfig = (
     )
 
     // 2. Query params normalization
-    const rawParamsSource = mutatedRequest.query ?? (mutatedRequest.url && typeof mutatedRequest.url === "object" ? (mutatedRequest.url as any).query : undefined) ?? baseConfig.requestParams
+    const urlQuerySource = mutatedRequest.url && typeof mutatedRequest.url === "object"
+        ? (mutatedRequest.url as unknown as Record<string, unknown>).query
+        : undefined
+    const rawParamsSource = (Array.isArray(urlQuerySource) && urlQuerySource.length > 0 ? urlQuerySource : mutatedRequest.query) ?? urlQuerySource ?? baseConfig.requestParams
     const requestParams: ItemUrl[] = []
 
     if (Array.isArray(rawParamsSource)) {
         for (const q of rawParamsSource) {
-            if (!q || (q as any).disabled) continue
+            if (!q || typeof q !== "object") continue
+            const rec = q as unknown as Record<string, unknown>
+            if (rec.disabled) continue
             requestParams.push({
-                ...(q as any),
-                key: resolveVariables((q as any).key, vars),
-                value: resolveVariables((q as any).value, vars),
+                ...(q as ItemUrl),
+                key: resolveVariables(rec.key, vars),
+                value: resolveVariables(rec.value, vars),
             })
         }
     } else if (rawParamsSource && typeof rawParamsSource === "object") {
@@ -405,19 +467,25 @@ const applyMutatedRequestToSendConfig = (
             })
         }
     }
+    requestParams.push(...extraAuthQueryParams)
 
     // 3. URL & Endpoint normalization
-    let baseUrl = baseConfig.baseUrl
-    let endpoint = baseConfig.endpoint
+    let baseUrl = resolveVariables(baseConfig.baseUrl, vars)
+    const rawPathVars = mutatedRequest.url && typeof mutatedRequest.url === "object" && Array.isArray(mutatedRequest.url.variable)
+        ? mutatedRequest.url.variable.filter((v) => !v.disabled)
+        : []
+    const resolveVarStr = (val: string) => resolveVariables(val, vars)
+    let endpoint = resolvePathVariables(resolveVariables(baseConfig.endpoint, vars), rawPathVars, resolveVarStr)
 
     let rawUrlString: unknown = undefined
     if (typeof mutatedRequest.url === "string") {
         rawUrlString = mutatedRequest.url
     } else if (mutatedRequest.url && typeof mutatedRequest.url === "object") {
-        if ("raw" in mutatedRequest.url && (mutatedRequest.url as any).raw !== undefined) {
-            rawUrlString = (mutatedRequest.url as any).raw
-        } else if ("href" in mutatedRequest.url && (mutatedRequest.url as any).href !== undefined) {
-            rawUrlString = (mutatedRequest.url as any).href
+        const urlObj = mutatedRequest.url as unknown as Record<string, unknown>
+        if ("raw" in urlObj && urlObj.raw !== undefined) {
+            rawUrlString = urlObj.raw
+        } else if ("href" in urlObj && urlObj.href !== undefined) {
+            rawUrlString = urlObj.href
         }
     }
 
@@ -427,31 +495,70 @@ const applyMutatedRequestToSendConfig = (
             try {
                 const parsed = new URL(rawUrl)
                 baseUrl = parsed.origin
-                endpoint = `${parsed.pathname}${parsed.search ? parsed.search : ""}${parsed.hash}`
+                const resolvedPathname = resolvePathVariables(parsed.pathname, rawPathVars, resolveVarStr)
+                endpoint = `${resolvedPathname}${parsed.search ? parsed.search : ""}${parsed.hash}`
             } catch {
-                endpoint = rawUrl.split("?")[0]
+                endpoint = resolvePathVariables(rawUrl.split(/[?#]/)[0], rawPathVars, resolveVarStr)
             }
         } else {
-            endpoint = rawUrl.split("?")[0]
+            endpoint = resolvePathVariables(rawUrl.split(/[?#]/)[0], rawPathVars, resolveVarStr)
         }
     }
 
     // 4. Body normalization
-    let raw = baseConfig.raw
+    let raw = baseConfig.raw !== undefined ? resolveVariables(baseConfig.raw, vars) : undefined
+    let formDataBody = baseConfig.formData
+
     if (typeof mutatedRequest.body === "string") {
         raw = resolveVariables(mutatedRequest.body, vars)
     } else if (mutatedRequest.body && typeof mutatedRequest.body === "object") {
-        if ("raw" in mutatedRequest.body && (mutatedRequest.body as any).raw !== undefined) {
-            raw = resolveVariables((mutatedRequest.body as any).raw, vars)
-        } else if (!("mode" in mutatedRequest.body) && !("formdata" in mutatedRequest.body)) {
+        const bodyObj = mutatedRequest.body as unknown as Record<string, unknown>
+        if (bodyObj.disabled) {
+            raw = undefined
+            formDataBody = undefined
+        } else if (bodyObj.mode === "urlencoded" && Array.isArray(bodyObj.urlencoded)) {
+            const params = new URLSearchParams()
+            for (const item of bodyObj.urlencoded) {
+                if (item && typeof item === "object") {
+                    const entry = item as Record<string, unknown>
+                    if (!entry.disabled && entry.key) {
+                        params.append(
+                            resolveVariables(entry.key, vars),
+                            resolveVariables(entry.value ?? "", vars)
+                        )
+                    }
+                }
+            }
+            raw = params.toString()
+            if (!contentType) contentType = "application/x-www-form-urlencoded"
+        } else if (bodyObj.mode === "graphql" && bodyObj.graphql && typeof bodyObj.graphql === "object") {
+            const gql = bodyObj.graphql as Record<string, unknown>
+            const q = resolveVariables(gql.query ?? "", vars)
+            let v: unknown = gql.variables
+            if (typeof v === "string") {
+                const resolvedV = resolveVariables(v, vars)
+                try { v = JSON.parse(resolvedV) } catch { v = resolvedV }
+            }
+            raw = JSON.stringify({ query: q, variables: v })
+            if (!contentType) contentType = "application/json"
+        } else if ("raw" in bodyObj && bodyObj.raw !== undefined) {
+            raw = resolveVariables(bodyObj.raw, vars)
+        } else if (!("mode" in bodyObj) && !("formdata" in bodyObj)) {
             // User set request.body = { ... } directly
-            raw = resolveVariables(mutatedRequest.body, vars)
+            raw = resolveVariables(bodyObj, vars)
+        }
+
+        if (!bodyObj.disabled && "formdata" in bodyObj && Array.isArray(bodyObj.formdata)) {
+            formDataBody = bodyObj.formdata.map((item) => {
+                const entry = item as ItemUrl
+                return {
+                    ...entry,
+                    key: resolveVariables(entry.key ?? "", vars),
+                    value: resolveVariables(entry.value ?? "", vars),
+                }
+            })
         }
     }
-
-    const formData = (mutatedRequest.body && typeof mutatedRequest.body === "object" && "formdata" in mutatedRequest.body)
-        ? (mutatedRequest.body as any).formdata
-        : baseConfig.formData
 
     return {
         baseUrl,
@@ -461,7 +568,7 @@ const applyMutatedRequestToSendConfig = (
         requestParams,
         contentType,
         raw,
-        formData,
+        formData: formDataBody,
         signal: baseConfig.signal,
     }
 }
@@ -494,6 +601,7 @@ export const useSendRequest = () => {
         }
 
         let finalConfig = config
+        let executedRequest: RestRequestResponse | undefined = context.request
         const collectedResults: ScriptResultDto[] = []
         const collectedLogs: ScriptLog[] = []
         const collectedMutations: ScriptMutationDto[] = []
@@ -512,9 +620,9 @@ export const useSendRequest = () => {
                     ...context.request,
                     method: config.method,
                     url: {
-                        ...(typeof context.request.url === "object" ? context.request.url : {}),
+                        ...(typeof context.request.url === "object" ? context.request.url : { host: [], path: [], query: [] }),
                         raw: initialFullUrl,
-                    } as any,
+                    },
                 }
 
                 const preOutput = await runPreRequestScript({
@@ -560,7 +668,24 @@ export const useSendRequest = () => {
                     })
                 }
 
+                executedRequest = preOutput.request
                 finalConfig = applyMutatedRequestToSendConfig(config, preOutput.request, varsObj, initialFullUrl)
+
+                if (preOutput.skipRequest) {
+                    collectedLogs.push({
+                        type: "info",
+                        message: "Request execution skipped by pm.execution.skipRequest()",
+                        timestamp: Date.now(),
+                        scriptType: "prerequest",
+                    })
+                    dispatch(setScriptResult({
+                        id: context.requestId,
+                        result: collectedResults,
+                        mutations: collectedMutations,
+                        logs: collectedLogs,
+                    }))
+                    return
+                }
             } catch (err: unknown) {
                 const msg = err instanceof Error ? err.message : String(err)
                 CustomToast.error(`Pre-request script error: ${msg}`)
@@ -591,6 +716,7 @@ export const useSendRequest = () => {
                 const {result, mutations, logs} = await runScript({
                     script: context.scriptValue,
                     response,
+                    request: executedRequest,
                     variables: varsObj,
                 })
 
